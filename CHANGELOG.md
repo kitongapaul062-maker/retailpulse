@@ -1,3 +1,12 @@
+## Unreleased — reproducibility and lineage integrity
+
+- Added additive DuckDB migrations for SHA-256 source, configuration, and output fingerprints.
+- Added canonical, key-order-independent pipeline configuration fingerprints.
+- Added chunked file hashing so fingerprint calculation does not load whole files into memory.
+- Added lineage verification for dataset/run association and current source/output file integrity.
+- Added regression coverage for deterministic fingerprints, persisted metadata, schema migration, and output tampering.
+- Existing CSV/JSON dataframe processing remains materialized in memory; bounded-memory end-to-end pipeline execution is not yet implemented.
+
 # Changelog
 
 ## 0.3.0

@@ -1,6 +1,7 @@
-﻿from __future__ import annotations
+from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import uuid
@@ -11,6 +12,22 @@ import pandas as pd
 
 from .config import CSV_CHUNK_ROWS, MAX_DATASET_ROWS, PROCESSED_DIR
 from .storage import connect
+
+
+
+def sha256_file(path: Path, *, chunk_size: int = 1024 * 1024) -> str:
+    """Return a stable SHA-256 digest without loading the complete file into memory."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(chunk_size), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def sha256_config(config: dict[str, Any] | None) -> str:
+    """Fingerprint a pipeline configuration using canonical JSON serialization."""
+    canonical = json.dumps(config or {}, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def quality_report(frame: pd.DataFrame) -> dict[str, Any]:
@@ -160,7 +177,12 @@ def process_dataset(
     input_rows = 0
     temp_output = PROCESSED_DIR / f".{dataset_id}.{run_id}.tmp"
     output_path = PROCESSED_DIR / f"{dataset_id}.csv"
+    backup_output = PROCESSED_DIR / f".{dataset_id}.{run_id}.bak"
     con = connect()
+    source_sha256 = sha256_file(source_path)
+    config_sha256 = sha256_config(transform_config)
+    backup_created = False
+    output_installed = False
     try:
         frame = read_dataset(source_path)
         input_rows = len(frame)
@@ -168,11 +190,9 @@ def process_dataset(
         report = quality_report(transformed)
         table_name = "dataset_" + dataset_id.replace("-", "")
 
-        # Stage output first; preserve the previous file until the DB commits.
-        backup_output = PROCESSED_DIR / f".{dataset_id}.{run_id}.bak"
+        # Stage the file and its fingerprint before committing database metadata.
         transformed.to_csv(temp_output, index=False)
-        backup_created = False
-        output_installed = False
+        output_sha256 = sha256_file(temp_output)
 
         con.execute("BEGIN TRANSACTION")
         try:
@@ -181,21 +201,24 @@ def process_dataset(
             con.unregister("incoming_frame")
             con.execute(
                 """INSERT INTO runs
-                   (run_id, dataset_id, status, input_rows, output_rows, quality_json, error_text)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                [run_id, dataset_id, "success", input_rows, len(transformed), json.dumps(report), None],
+                   (run_id, dataset_id, status, input_rows, output_rows, quality_json, error_text,
+                    source_sha256, config_sha256, output_sha256)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [run_id, dataset_id, "success", input_rows, len(transformed),
+                 json.dumps(report), None, source_sha256, config_sha256, output_sha256],
             )
             con.execute(
                 """INSERT INTO lineage
-                   (lineage_id, dataset_id, run_id, source_file, transformations_json)
-                   VALUES (?, ?, ?, ?, ?)""",
-                [str(uuid.uuid4()), dataset_id, run_id, source_path.name, json.dumps(applied)],
+                   (lineage_id, dataset_id, run_id, source_file, transformations_json,
+                    source_sha256, config_sha256, output_sha256)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                [str(uuid.uuid4()), dataset_id, run_id, source_path.name, json.dumps(applied),
+                 source_sha256, config_sha256, output_sha256],
             )
 
             if output_path.exists():
                 os.replace(output_path, backup_output)
                 backup_created = True
-
             os.replace(temp_output, output_path)
             output_installed = True
             con.execute("COMMIT")
@@ -204,21 +227,17 @@ def process_dataset(
                 con.execute("ROLLBACK")
             except Exception:
                 pass
-
             if backup_created and backup_output.exists():
                 if output_path.exists():
                     output_path.unlink()
                 os.replace(backup_output, output_path)
+                backup_created = False
             elif output_installed and output_path.exists():
                 output_path.unlink()
             raise
 
         if backup_created:
-            try:
-                backup_output.unlink(missing_ok=True)
-            except OSError:
-                pass
-
+            backup_output.unlink(missing_ok=True)
         return {
             "run_id": run_id,
             "status": "success",
@@ -227,14 +246,19 @@ def process_dataset(
             "quality": report,
             "transformations": applied,
             "output_file": output_path.name,
+            "source_sha256": source_sha256,
+            "config_sha256": config_sha256,
+            "output_sha256": output_sha256,
         }
     except Exception as exc:
         try:
             con.execute(
                 """INSERT INTO runs
-                   (run_id, dataset_id, status, input_rows, output_rows, quality_json, error_text)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)""",
-                [run_id, dataset_id, "failed", input_rows, 0, "{}", str(exc)[:1000]],
+                   (run_id, dataset_id, status, input_rows, output_rows, quality_json, error_text,
+                    source_sha256, config_sha256)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                [run_id, dataset_id, "failed", input_rows, 0, "{}", str(exc)[:1000],
+                 source_sha256, config_sha256],
             )
         except Exception:
             pass
@@ -242,4 +266,4 @@ def process_dataset(
     finally:
         con.close()
         temp_output.unlink(missing_ok=True)
-
+        # A backup is only retained if recovery itself failed; never silently delete it.

@@ -10,9 +10,9 @@ from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, ConfigDict, Field
 from . import __version__
-from .config import RAW_DIR, MAX_UPLOAD_BYTES
+from .config import RAW_DIR, PROCESSED_DIR, MAX_UPLOAD_BYTES
 from .storage import connect
-from .engine import read_dataset, quality_report, process_dataset
+from .engine import read_dataset, quality_report, process_dataset, sha256_file
 
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
@@ -79,17 +79,23 @@ async def upload_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
         raise HTTPException(400, f"Could not parse dataset: {str(exc)[:300]}") from exc
     con=connect()
     try:
-        con.execute("INSERT INTO datasets (dataset_id,filename,file_type,row_count,columns_json) VALUES (?,?,?,?,?)",
-          [dataset_id,filename,suffix[1:],len(frame),json.dumps([str(c) for c in frame.columns])])
+        source_sha256 = sha256_file(path)
+        con.execute(
+            """INSERT INTO datasets
+               (dataset_id,filename,file_type,row_count,columns_json,source_sha256)
+               VALUES (?,?,?,?,?,?)""",
+            [dataset_id, filename, suffix[1:], len(frame),
+             json.dumps([str(c) for c in frame.columns]), source_sha256],
+        )
     finally: con.close()
-    return {"dataset_id":dataset_id,"filename":filename,"rows":len(frame),"columns":[str(c) for c in frame.columns],"quality":quality_report(frame)}
+    return {"dataset_id":dataset_id,"filename":filename,"rows":len(frame),"columns":[str(c) for c in frame.columns],"quality":quality_report(frame),"source_sha256":source_sha256}
 
 @app.get("/api/datasets")
 def list_datasets() -> list[dict[str, Any]]:
     con=connect()
     try:
         rows=con.execute("SELECT dataset_id,filename,file_type,row_count,columns_json,created_at FROM datasets ORDER BY created_at DESC").fetchall()
-        return [{"dataset_id":r[0],"filename":r[1],"file_type":r[2],"row_count":r[3],"columns":json.loads(r[4]),"created_at":str(r[5])} for r in rows]
+        return [{"dataset_id":r[0],"filename":r[1],"file_type":r[2],"row_count":r[3],"columns":json.loads(r[4]),"created_at":str(r[5]),"source_sha256":r[6],"config_sha256":r[7],"output_sha256":r[8]} for r in rows]
     finally: con.close()
 
 def dataset_meta(dataset_id: str) -> dict[str, Any]:
@@ -130,8 +136,13 @@ def run_dataset(dataset_id: str, request: RunRequest) -> dict[str, Any]:
 def list_runs(limit: int = 100) -> list[dict[str, Any]]:
     con=connect()
     try:
-        rows=con.execute("SELECT run_id,dataset_id,status,input_rows,output_rows,quality_json,error_text,created_at FROM runs ORDER BY created_at DESC LIMIT ?",[max(1,min(limit,500))]).fetchall()
-        return [{"run_id":r[0],"dataset_id":r[1],"status":r[2],"input_rows":r[3],"output_rows":r[4],"quality":json.loads(r[5]),"error":r[6],"created_at":str(r[7])} for r in rows]
+        rows=con.execute(
+            """SELECT run_id,dataset_id,status,input_rows,output_rows,quality_json,error_text,
+                      created_at,source_sha256,config_sha256,output_sha256
+               FROM runs ORDER BY created_at DESC LIMIT ?""",
+            [max(1,min(limit,500))],
+        ).fetchall()
+        return [{"run_id":r[0],"dataset_id":r[1],"status":r[2],"input_rows":r[3],"output_rows":r[4],"quality":json.loads(r[5]),"error":r[6],"created_at":str(r[7]),"source_sha256":r[8],"config_sha256":r[9],"output_sha256":r[10]} for r in rows]
     finally: con.close()
 
 @app.get("/api/runs/{run_id}")
@@ -207,17 +218,73 @@ def sales_analytics() -> dict[str, Any]:
 def all_lineage() -> list[dict[str, Any]]:
     con=connect()
     try:
-        rows=con.execute("SELECT l.dataset_id,d.filename,l.run_id,l.source_file,l.transformations_json,l.created_at FROM lineage l LEFT JOIN datasets d ON d.dataset_id=l.dataset_id ORDER BY l.created_at DESC LIMIT 500").fetchall()
-        return [{"dataset_id":r[0],"filename":r[1],"run_id":r[2],"source_file":r[3],"transformations":json.loads(r[4]),"created_at":str(r[5])} for r in rows]
+        rows=con.execute(
+            """SELECT l.dataset_id,d.filename,l.run_id,l.source_file,l.transformations_json,
+                      l.created_at,l.source_sha256,l.config_sha256,l.output_sha256
+               FROM lineage l LEFT JOIN datasets d ON d.dataset_id=l.dataset_id
+               ORDER BY l.created_at DESC LIMIT 500"""
+        ).fetchall()
+        return [{"dataset_id":r[0],"filename":r[1],"run_id":r[2],"source_file":r[3],"transformations":json.loads(r[4]),"created_at":str(r[5]),"source_sha256":r[6],"config_sha256":r[7],"output_sha256":r[8]} for r in rows]
     finally: con.close()
 
 @app.get("/api/lineage/{dataset_id}")
 def get_lineage(dataset_id: str) -> list[dict[str, Any]]:
     dataset_meta(dataset_id); con=connect()
     try:
-        rows=con.execute("SELECT run_id,source_file,transformations_json,created_at FROM lineage WHERE dataset_id=? ORDER BY created_at DESC",[dataset_id]).fetchall()
-        return [{"run_id":r[0],"source_file":r[1],"transformations":json.loads(r[2]),"created_at":str(r[3])} for r in rows]
+        rows=con.execute(
+            """SELECT run_id,source_file,transformations_json,created_at,
+                      source_sha256,config_sha256,output_sha256
+               FROM lineage WHERE dataset_id=? ORDER BY created_at DESC""",
+            [dataset_id],
+        ).fetchall()
+        return [{"run_id":r[0],"source_file":r[1],"transformations":json.loads(r[2]),"created_at":str(r[3]),"source_sha256":r[4],"config_sha256":r[5],"output_sha256":r[6]} for r in rows]
     finally: con.close()
+
+@app.get("/api/lineage/{dataset_id}/verify")
+def verify_dataset_lineage(dataset_id: str) -> dict[str, Any]:
+    """Check run association and compare recorded source/output hashes to disk."""
+    meta = dataset_meta(dataset_id)
+    source = raw_path(meta)
+    output = PROCESSED_DIR / f"{dataset_id}.csv"
+    con = connect()
+    try:
+        rows = con.execute(
+            """SELECT l.run_id,l.dataset_id,r.dataset_id,r.status,
+                      l.source_sha256,r.source_sha256,l.config_sha256,r.config_sha256,
+                      l.output_sha256,r.output_sha256
+               FROM lineage l LEFT JOIN runs r ON r.run_id=l.run_id
+               WHERE l.dataset_id=? ORDER BY l.created_at DESC LIMIT 1""",
+            [dataset_id],
+        ).fetchall()
+    finally:
+        con.close()
+
+    checks = []
+    current_source_hash = sha256_file(source) if source.exists() else None
+    current_output_hash = sha256_file(output) if output.exists() else None
+    for row in rows:
+        checks.append({
+            "run_id": row[0],
+            "dataset_association": row[1] == row[2] == dataset_id,
+            "run_successful": row[3] == "success",
+            "source_fingerprint_matches": bool(row[4] and row[4] == row[5] == current_source_hash),
+            "configuration_fingerprint_matches": bool(row[6] and row[6] == row[7]),
+            "output_fingerprint_matches": bool(row[8] and row[8] == row[9] == current_output_hash),
+        })
+    valid = bool(checks) and all(
+        item["dataset_association"] and item["run_successful"]
+        and item["source_fingerprint_matches"]
+        and item["configuration_fingerprint_matches"]
+        and item["output_fingerprint_matches"]
+        for item in checks
+    )
+    return {
+        "dataset_id": dataset_id,
+        "integrity_status": "verified" if valid else ("no_lineage" if not checks else "warning"),
+        "lineage_records": len(checks),
+        "checks": checks,
+    }
+
 
 @app.get("/api/docs/guide")
 def documentation() -> dict[str, Any]:
@@ -226,6 +293,6 @@ def documentation() -> dict[str, Any]:
       {"title":"Build a pipeline","text":"Create a named pipeline for a dataset. Configure column renames, supported type conversions, and duplicate removal."},
       {"title":"Quality","text":"Quality checks report missing cells and duplicate rows. Duplicate records are surfaced as review candidates, not automatically discarded."},
       {"title":"Analytics","text":"Sales totals are computed only when recognized quantity and unit-price columns are present."},
-      {"title":"Lineage","text":"Each successful run records its source file, run identifier, and applied transformations. Failed runs are recorded separately."},
+      {"title":"Lineage","text":"Each successful run records source, canonical configuration, and output SHA-256 fingerprints. The lineage verification endpoint checks run association and current file fingerprints. Failed runs are recorded separately."},
       {"title":"Local safety","text":"The service is single-user and local-only. Do not expose it publicly or upload sensitive customer/payment information."}
     ]}

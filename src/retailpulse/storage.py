@@ -44,4 +44,15 @@ def connect() -> duckdb.DuckDBPyConnection:
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
         )
     """)
+    # Additive, restart-safe migrations. Existing records and columns are preserved.
+    for table, column in (
+        ("datasets", "source_sha256 VARCHAR"),
+        ("runs", "source_sha256 VARCHAR"),
+        ("runs", "config_sha256 VARCHAR"),
+        ("runs", "output_sha256 VARCHAR"),
+        ("lineage", "source_sha256 VARCHAR"),
+        ("lineage", "config_sha256 VARCHAR"),
+        ("lineage", "output_sha256 VARCHAR"),
+    ):
+        con.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column}")
     return con
