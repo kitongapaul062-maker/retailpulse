@@ -2,31 +2,33 @@
 
 **Clarity in every record.**
 
-RetailPulse is a local-first retail data engineering and intelligence application. It provides a working first-release foundation for importing retail datasets, validating records, applying safe transformations, storing processed data in DuckDB, and reviewing quality, analytics, execution history, and lineage.
+RetailPulse is a local-first retail data engineering and intelligence application for importing retail datasets, validating records, applying reproducible transformations, storing processed data in DuckDB, and reviewing quality, analytics, execution history, and lineage.
 
 ## Status
 
-Version 0.2.0 is an initial working release, not a production-certified service. It is designed for local development and transparent demonstration. Sample data is synthetic and is labelled as such.
+Version 0.3.0 is an engineering-improved local release, not a production-certified service. It is intended for local development and transparent demonstration. Sample data is synthetic and labelled as such.
 
-## Included in this release
+## Included capabilities
 
-- CSV and JSON dataset ingestion
+- CSV and JSON dataset ingestion with upload-size and row-count limits
+- UTF-8 CSV header validation, duplicate/blank column rejection, and dataset schema checks
 - Dataset preview and schema summary
 - Data quality checks for missing values and duplicate rows
-- Safe column rename and type-conversion transformations
-- Local DuckDB persistence
-- Pipeline run records, status, record counts, and error logs
-- Basic sales analytics when expected retail columns are present
-- Dataset lineage metadata
+- Validated column renaming, integer/float/string/datetime conversion, and duplicate removal
+- Original source-file preservation and local DuckDB persistence
+- Pipeline run records, status, input/output row counts, quality summaries, and failure messages
+- Transactional persistence of processed tables, successful run records, and lineage metadata
+- Reproducible transformation records linked to source datasets and run identifiers
+- Basic sales analytics when recognized retail columns are present
 - FastAPI REST endpoints and interactive API documentation
 - Lightweight browser dashboard
-- Automated tests and GitHub Actions CI
+- Automated tests using an isolated temporary data directory, coverage reporting, Ruff lint checks, mypy static checks, and GitHub Actions CI
 
 ## Requirements
 
 - Python 3.11 or newer
 - Windows, macOS, or Linux
-- Internet only for the initial dependency installation; runtime data stays local
+- Internet only for initial dependency installation; runtime data stays local
 
 ## Quick start (Windows PowerShell)
 
@@ -43,7 +45,19 @@ python -m uvicorn retailpulse.main:app --host 127.0.0.1 --port 8000
 
 Open `http://127.0.0.1:8000` for the dashboard and `http://127.0.0.1:8000/docs` for API documentation.
 
-If PowerShell blocks activation, run `.\.venv\Scripts\python.exe -m pip install -e ".[dev]"` and then `.\.venv\Scripts\python.exe -m uvicorn retailpulse.main:app --host 127.0.0.1 --port 8000`.
+If PowerShell blocks activation, use ` .\.venv\Scripts\python.exe ` in place of `python` and `pip`.
+
+## Data ingestion limits
+
+The defaults are configurable through environment variables:
+
+| Variable | Default | Purpose |
+|---|---:|---|
+| `RETAILPULSE_MAX_UPLOAD_BYTES` | 15 MiB | Maximum uploaded file size |
+| `RETAILPULSE_MAX_DATASET_ROWS` | 1,000,000 | Maximum rows accepted per dataset |
+| `RETAILPULSE_CSV_CHUNK_ROWS` | 50,000 | CSV parser batch size |
+
+CSV parsing is performed in batches and stops when the configured row ceiling is exceeded. The current transformation engine still materializes the accepted dataset as a pandas DataFrame; this is bounded ingestion, not fully streaming end-to-end processing.
 
 ## Workspace capabilities
 
@@ -61,27 +75,21 @@ If PowerShell blocks activation, run `.\.venv\Scripts\python.exe -m pip install 
 - `GET /api/datasets`
 - `GET /api/datasets/{dataset_id}`
 - `GET /api/datasets/{dataset_id}/preview`
-- `POST /api/datasets/{dataset_id}/run` — validate, transform, and persist
-- `GET /api/runs`
-- `GET /api/analytics/summary`
-- `GET /api/lineage/{dataset_id}`
-- `GET /api/lineage`
 - `GET /api/datasets/{dataset_id}/quality`
-- `GET /api/analytics/sales`
+- `POST /api/datasets/{dataset_id}/run`
+- `GET /api/runs` and `GET /api/runs/{run_id}`
+- `GET /api/analytics/summary` and `GET /api/analytics/sales`
+- `GET /api/lineage` and `GET /api/lineage/{dataset_id}`
 - `GET /api/pipelines` / `POST /api/pipelines`
 - `POST /api/pipelines/{pipeline_id}/run`
 - `GET /api/docs/guide`
 
-## Retail CSV columns
-
-Analytics recognizes common column names such as `quantity`, `unit_price`, `price`, `revenue`, `sales`, `product`, `product_name`, `order_id`, and `order_date`. Unknown columns are retained.
-
 ## Data and security notes
 
-- Uploaded source files are stored locally under `data/raw`.
+- Uploaded source files are stored locally under `data/raw`; processed CSV outputs are stored under `data/processed`.
 - The local DuckDB database is stored at `data/retailpulse.duckdb`.
-- Do not expose the development server to the public internet.
-- This initial release does not include multi-user authentication, cloud deployment, scheduled jobs, external API credentials, or enterprise-grade tenant isolation.
+- The service is single-user and local-only. Do not expose the development server to the public internet.
+- This release does not include multi-user authentication, cloud deployment, scheduled jobs, external API credentials, or enterprise-grade tenant isolation.
 - Do not upload confidential customer or payment data until appropriate access controls and privacy safeguards have been implemented.
 - Synthetic sample data is not real retailer data.
 
@@ -89,8 +97,10 @@ Analytics recognizes common column names such as `quantity`, `unit_price`, `pric
 
 ```powershell
 pip install -e ".[dev]"
-pytest
-ruff check .
+pytest --cov=retailpulse --cov-report=term-missing
+ruff check src tests
+ruff format --check .
+mypy src/retailpulse
 ```
 
 See `CHANGELOG.md`, `CONTRIBUTING.md`, and `docs/` for project details.

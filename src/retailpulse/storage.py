@@ -1,7 +1,7 @@
 import duckdb
 from .config import DB_PATH
 
-def connect():
+def connect() -> duckdb.DuckDBPyConnection:
     con = duckdb.connect(str(DB_PATH))
     con.execute("""
         CREATE TABLE IF NOT EXISTS datasets (

@@ -1,64 +1,82 @@
 from __future__ import annotations
-import json, uuid
+import json
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from typing import Any
 from pathlib import Path
+
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.responses import HTMLResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
+from . import __version__
 from .config import RAW_DIR, MAX_UPLOAD_BYTES
 from .storage import connect
-from .engine import read_dataset, quality_report, process_dataset, apply_transformations
+from .engine import read_dataset, quality_report, process_dataset
 
-app = FastAPI(title="RetailPulse API", version="0.2.0",
-              description="Local-first retail data intelligence and engineering workspace.")
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    connection = connect()
+    connection.close()
+    yield
+
+
+app = FastAPI(
+    title="RetailPulse API",
+    version=__version__,
+    description="Local-first retail data intelligence and engineering workspace.",
+    lifespan=lifespan,
+)
 
 class RunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     rename_columns: dict[str, str] = Field(default_factory=dict)
     convert_types: dict[str, str] = Field(default_factory=dict)
     drop_duplicates: bool = False
+
 
 class PipelineConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     name: str = Field(min_length=1, max_length=100)
-    dataset_id: str
+    dataset_id: str = Field(min_length=1)
     rename_columns: dict[str, str] = Field(default_factory=dict)
     convert_types: dict[str, str] = Field(default_factory=dict)
     drop_duplicates: bool = False
 
-@app.on_event("startup")
-def initialize():
-    con=connect()
-    try:
-        con.execute("""CREATE TABLE IF NOT EXISTS pipeline_configs (
-            pipeline_id VARCHAR PRIMARY KEY, name VARCHAR NOT NULL, dataset_id VARCHAR NOT NULL,
-            config_json VARCHAR NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)""")
-    finally: con.close()
-
 @app.get("/", response_class=HTMLResponse)
-def dashboard():
+def dashboard() -> str:
     return (Path(__file__).resolve().parents[2] / "frontend" / "index.html").read_text(encoding="utf-8")
 
 @app.get("/api/health")
-def health():
+def health() -> dict[str, str]:
     con=connect()
     try:
         con.execute("SELECT 1")
-        return {"status":"ok","service":"RetailPulse","version":"0.2.0","storage":"DuckDB","mode":"local"}
+        return {"status":"ok","service":"RetailPulse","version":__version__,"storage":"DuckDB","mode":"local"}
     finally: con.close()
 
 @app.post("/api/datasets")
-async def upload_dataset(file: UploadFile = File(...)):
+async def upload_dataset(file: UploadFile = File(...)) -> dict[str, Any]:
     filename=Path(file.filename or "").name
     suffix=Path(filename).suffix.lower()
     if suffix not in {".csv",".json"}: raise HTTPException(400,"Only .csv and .json uploads are accepted.")
     content=await file.read(MAX_UPLOAD_BYTES+1)
     if len(content)>MAX_UPLOAD_BYTES: raise HTTPException(413,f"Upload exceeds {MAX_UPLOAD_BYTES} bytes.")
-    if not content: raise HTTPException(400,"The uploaded file is empty.")
-    dataset_id=str(uuid.uuid4()); path=RAW_DIR/f"{dataset_id}{suffix}"
-    path.write_bytes(content)
+    if not content:
+        raise HTTPException(400, "The uploaded file is empty.")
+    dataset_id = str(uuid.uuid4())
+    path = RAW_DIR / f"{dataset_id}{suffix}"
+    try:
+        path.write_bytes(content)
+    except OSError as exc:
+        raise HTTPException(500, "Unable to store the uploaded dataset locally.") from exc
     try:
         frame=read_dataset(path)
-        if len(frame.columns)==0: raise ValueError("Dataset has no columns.")
-    except Exception as exc:
-        path.unlink(missing_ok=True); raise HTTPException(400,f"Could not parse dataset: {str(exc)[:300]}")
+        if len(frame.columns) == 0:
+            raise ValueError("Dataset has no columns.")
+    except (ValueError, OSError, UnicodeError) as exc:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, f"Could not parse dataset: {str(exc)[:300]}") from exc
     con=connect()
     try:
         con.execute("INSERT INTO datasets (dataset_id,filename,file_type,row_count,columns_json) VALUES (?,?,?,?,?)",
@@ -67,33 +85,33 @@ async def upload_dataset(file: UploadFile = File(...)):
     return {"dataset_id":dataset_id,"filename":filename,"rows":len(frame),"columns":[str(c) for c in frame.columns],"quality":quality_report(frame)}
 
 @app.get("/api/datasets")
-def list_datasets():
+def list_datasets() -> list[dict[str, Any]]:
     con=connect()
     try:
         rows=con.execute("SELECT dataset_id,filename,file_type,row_count,columns_json,created_at FROM datasets ORDER BY created_at DESC").fetchall()
         return [{"dataset_id":r[0],"filename":r[1],"file_type":r[2],"row_count":r[3],"columns":json.loads(r[4]),"created_at":str(r[5])} for r in rows]
     finally: con.close()
 
-def dataset_meta(dataset_id):
+def dataset_meta(dataset_id: str) -> dict[str, Any]:
     con=connect()
     try: r=con.execute("SELECT dataset_id,filename,file_type,row_count,columns_json,created_at FROM datasets WHERE dataset_id=?",[dataset_id]).fetchone()
     finally: con.close()
     if not r: raise HTTPException(404,"Dataset not found.")
     return {"dataset_id":r[0],"filename":r[1],"file_type":r[2],"row_count":r[3],"columns":json.loads(r[4]),"created_at":str(r[5])}
 
-def raw_path(meta): return RAW_DIR/(meta["dataset_id"]+("." + meta["file_type"]))
+def raw_path(meta: dict[str, Any]) -> Path: return RAW_DIR/(meta["dataset_id"]+("." + meta["file_type"]))
 
 @app.get("/api/datasets/{dataset_id}")
-def get_dataset(dataset_id:str): return dataset_meta(dataset_id)
+def get_dataset(dataset_id: str) -> dict[str, Any]: return dataset_meta(dataset_id)
 
 @app.get("/api/datasets/{dataset_id}/preview")
-def preview_dataset(dataset_id:str,limit:int=20):
+def preview_dataset(dataset_id: str, limit: int = 20) -> dict[str, Any]:
     meta=dataset_meta(dataset_id); frame=read_dataset(raw_path(meta))
     return {"dataset":meta,"columns":[{"name":str(c),"dtype":str(frame[c].dtype),"nullable":bool(frame[c].isna().any())} for c in frame.columns],
             "rows":frame.head(max(1,min(limit,100))).fillna("").to_dict(orient="records")}
 
 @app.get("/api/datasets/{dataset_id}/quality")
-def dataset_quality(dataset_id:str):
+def dataset_quality(dataset_id: str) -> dict[str, Any]:
     meta=dataset_meta(dataset_id); frame=read_dataset(raw_path(meta)); report=quality_report(frame)
     missing=[{"column":str(c),"missing":int(n)} for c,n in frame.isna().sum().items() if n]
     duplicates=frame[frame.duplicated(keep=False)].fillna("").head(100).to_dict(orient="records")
@@ -103,13 +121,13 @@ def dataset_quality(dataset_id:str):
                      {"rule":"no duplicate rows","status":"passed" if report["duplicate_rows"]==0 else "warning"}]}
 
 @app.post("/api/datasets/{dataset_id}/run")
-def run_dataset(dataset_id:str,request:RunRequest):
+def run_dataset(dataset_id: str, request: RunRequest) -> dict[str, Any]:
     meta=dataset_meta(dataset_id)
     try: return process_dataset(dataset_id,raw_path(meta),request.model_dump())
     except Exception as exc: raise HTTPException(422,f"Pipeline failed: {str(exc)[:500]}")
 
 @app.get("/api/runs")
-def list_runs(limit:int=100):
+def list_runs(limit: int = 100) -> list[dict[str, Any]]:
     con=connect()
     try:
         rows=con.execute("SELECT run_id,dataset_id,status,input_rows,output_rows,quality_json,error_text,created_at FROM runs ORDER BY created_at DESC LIMIT ?",[max(1,min(limit,500))]).fetchall()
@@ -117,13 +135,13 @@ def list_runs(limit:int=100):
     finally: con.close()
 
 @app.get("/api/runs/{run_id}")
-def get_run(run_id:str):
+def get_run(run_id: str) -> dict[str, Any]:
     for r in list_runs(500):
         if r["run_id"]==run_id: return r
     raise HTTPException(404,"Run not found.")
 
 @app.get("/api/pipelines")
-def list_pipelines():
+def list_pipelines() -> list[dict[str, Any]]:
     con=connect()
     try:
         rows=con.execute("SELECT pipeline_id,name,dataset_id,config_json,created_at FROM pipeline_configs ORDER BY created_at DESC").fetchall()
@@ -131,7 +149,7 @@ def list_pipelines():
     finally: con.close()
 
 @app.post("/api/pipelines")
-def create_pipeline(req:PipelineConfig):
+def create_pipeline(req: PipelineConfig) -> dict[str, Any]:
     dataset_meta(req.dataset_id); pid=str(uuid.uuid4()); cfg=req.model_dump(exclude={"name","dataset_id"})
     con=connect()
     try: con.execute("INSERT INTO pipeline_configs(pipeline_id,name,dataset_id,config_json) VALUES(?,?,?,?)",[pid,req.name,req.dataset_id,json.dumps(cfg)])
@@ -139,7 +157,7 @@ def create_pipeline(req:PipelineConfig):
     return {"pipeline_id":pid,"name":req.name,"dataset_id":req.dataset_id,"config":cfg,"status":"saved"}
 
 @app.post("/api/pipelines/{pipeline_id}/run")
-def execute_pipeline(pipeline_id:str):
+def execute_pipeline(pipeline_id: str) -> dict[str, Any]:
     con=connect()
     try: row=con.execute("SELECT dataset_id,config_json FROM pipeline_configs WHERE pipeline_id=?",[pipeline_id]).fetchone()
     finally: con.close()
@@ -149,16 +167,21 @@ def execute_pipeline(pipeline_id:str):
     except Exception as exc: raise HTTPException(422,f"Pipeline failed: {str(exc)[:500]}")
 
 @app.get("/api/analytics/summary")
-def analytics_summary():
+def analytics_summary() -> dict[str, int]:
     con=connect()
     try:
-        d=con.execute("SELECT COUNT(*),COALESCE(SUM(row_count),0) FROM datasets").fetchone()
-        r=con.execute("SELECT COUNT(*),COUNT(*) FILTER(WHERE status='success'),COUNT(*) FILTER(WHERE status='failed') FROM runs").fetchone()
+        d = con.execute(
+            "SELECT COUNT(*),COALESCE(SUM(row_count),0) FROM datasets"
+        ).fetchone() or (0, 0)
+        r = con.execute(
+            "SELECT COUNT(*),COUNT(*) FILTER(WHERE status='success'),"
+            "COUNT(*) FILTER(WHERE status='failed') FROM runs"
+        ).fetchone() or (0, 0, 0)
         return {"datasets":d[0],"source_rows":d[1],"runs":r[0],"successful_runs":r[1],"failed_runs":r[2]}
     finally: con.close()
 
 @app.get("/api/analytics/sales")
-def sales_analytics():
+def sales_analytics() -> dict[str, Any]:
     con=connect()
     try:
         tables=con.execute("SELECT table_name FROM information_schema.tables WHERE table_schema='main'").fetchall()
@@ -172,7 +195,7 @@ def sales_analytics():
             product=next((lower[x] for x in ("product","product_name","item","sku") if x in lower),None)
             if qty and price:
                 q=f'SELECT SUM(TRY_CAST("{qty}" AS DOUBLE)*TRY_CAST("{price}" AS DOUBLE)),SUM(TRY_CAST("{qty}" AS DOUBLE)) FROM "{table}"'
-                revenue,units=con.execute(q).fetchone()
+                revenue, units = con.execute(q).fetchone() or (0, 0)
                 by_product=[]
                 if product:
                     by_product=con.execute(f'SELECT CAST("{product}" AS VARCHAR),SUM(TRY_CAST("{qty}" AS DOUBLE)*TRY_CAST("{price}" AS DOUBLE)) AS revenue FROM "{table}" GROUP BY 1 ORDER BY 2 DESC LIMIT 20').fetchall()
@@ -181,7 +204,7 @@ def sales_analytics():
     finally: con.close()
 
 @app.get("/api/lineage")
-def all_lineage():
+def all_lineage() -> list[dict[str, Any]]:
     con=connect()
     try:
         rows=con.execute("SELECT l.dataset_id,d.filename,l.run_id,l.source_file,l.transformations_json,l.created_at FROM lineage l LEFT JOIN datasets d ON d.dataset_id=l.dataset_id ORDER BY l.created_at DESC LIMIT 500").fetchall()
@@ -189,7 +212,7 @@ def all_lineage():
     finally: con.close()
 
 @app.get("/api/lineage/{dataset_id}")
-def get_lineage(dataset_id:str):
+def get_lineage(dataset_id: str) -> list[dict[str, Any]]:
     dataset_meta(dataset_id); con=connect()
     try:
         rows=con.execute("SELECT run_id,source_file,transformations_json,created_at FROM lineage WHERE dataset_id=? ORDER BY created_at DESC",[dataset_id]).fetchall()
@@ -197,12 +220,12 @@ def get_lineage(dataset_id:str):
     finally: con.close()
 
 @app.get("/api/docs/guide")
-def documentation():
-    return {"product":"RetailPulse","version":"0.2.0","sections":[
-      {"title":"Import data","text":"Upload CSV or JSON files in Data Sources. Original uploads are preserved under data/raw."},
+def documentation() -> dict[str, Any]:
+    return {"product":"RetailPulse","version":__version__,"sections":[
+      {"title":"Import data","text":"Upload UTF-8 CSV or JSON files in Data Sources. Upload size and row limits are enforced; original uploads are preserved under data/raw."},
       {"title":"Build a pipeline","text":"Create a named pipeline for a dataset. Configure column renames, supported type conversions, and duplicate removal."},
       {"title":"Quality","text":"Quality checks report missing cells and duplicate rows. Duplicate records are surfaced as review candidates, not automatically discarded."},
       {"title":"Analytics","text":"Sales totals are computed only when recognized quantity and unit-price columns are present."},
-      {"title":"Lineage","text":"Each successful run records its source file and applied transformations."},
+      {"title":"Lineage","text":"Each successful run records its source file, run identifier, and applied transformations. Failed runs are recorded separately."},
       {"title":"Local safety","text":"The service is single-user and local-only. Do not expose it publicly or upload sensitive customer/payment information."}
     ]}
