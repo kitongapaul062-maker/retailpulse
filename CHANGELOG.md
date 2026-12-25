@@ -1,3 +1,23 @@
+## Unreleased — bounded-memory CSV execution
+
+- Preserved source row order through DuckDB staging and global duplicate removal.
+- Preserved the number of rows read when a batch transformation fails, so failed-run metadata remains accurate.
+- Added a lazy CSV chunk iterator that enforces the configured row limit without collecting all chunks.
+- Added DuckDB-backed chunk ingestion and output generation for CSV pipeline runs.
+- Applied configured column renames and type conversions per batch; duplicate removal is performed globally in DuckDB across batch boundaries.
+- Added bounded-batch, row-limit, and cross-batch duplicate regression tests.
+- JSON pipeline execution remains in-memory; upload request buffering remains capped by the configured upload-size limit.
+- Preview and detailed quality endpoints still materialize datasets; the streaming guarantee applies to CSV pipeline execution.
+
+## Unreleased — reproducibility and lineage integrity
+
+- Added additive DuckDB migrations for SHA-256 source, configuration, and output fingerprints.
+- Added canonical, key-order-independent pipeline configuration fingerprints.
+- Added chunked file hashing so fingerprint calculation does not load whole files into memory.
+- Added lineage verification for dataset/run association and current source/output file integrity.
+- Added regression coverage for deterministic fingerprints, persisted metadata, schema migration, and output tampering.
+- Existing CSV/JSON dataframe processing remains materialized in memory; bounded-memory end-to-end pipeline execution is not yet implemented.
+
 # Changelog
 
 ## 0.3.0
