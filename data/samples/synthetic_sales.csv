@@ -1,0 +1,4 @@
+order_id,order_date,product,quantity,unit_price
+SYN-1001,2026-01-05,Tea,2,150.00
+SYN-1002,2026-01-05,Rice,1,220.00
+SYN-1003,2026-01-06,Soap,3,85.00

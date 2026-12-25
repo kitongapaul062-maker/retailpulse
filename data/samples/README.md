@@ -1,0 +1,1 @@
+The accompanying sales CSV is synthetic demonstration data. It does not represent a real retailer or customer.
