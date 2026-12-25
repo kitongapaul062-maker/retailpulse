@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import csv
 import json
@@ -59,13 +59,16 @@ def read_dataset(path: Path) -> pd.DataFrame:
         total_rows = 0
         try:
             reader = pd.read_csv(path, chunksize=CSV_CHUNK_ROWS, encoding="utf-8-sig")
-            for chunk in reader:
-                total_rows += len(chunk)
-                if total_rows > MAX_DATASET_ROWS:
-                    raise ValueError(
-                        f"Dataset exceeds the configured limit of {MAX_DATASET_ROWS:,} rows."
-                    )
-                chunks.append(chunk)
+            try:
+                for chunk in reader:
+                    total_rows += len(chunk)
+                    if total_rows > MAX_DATASET_ROWS:
+                        raise ValueError(
+                            f"Dataset exceeds the configured limit of {MAX_DATASET_ROWS:,} rows."
+                        )
+                    chunks.append(chunk)
+            finally:
+                reader.close()
         except pd.errors.EmptyDataError as exc:
             raise ValueError("CSV file is empty or has no header.") from exc
         except UnicodeDecodeError as exc:
@@ -165,8 +168,12 @@ def process_dataset(
         report = quality_report(transformed)
         table_name = "dataset_" + dataset_id.replace("-", "")
 
-        # Prepare the file before opening the database transaction.
+        # Stage output first; preserve the previous file until the DB commits.
+        backup_output = PROCESSED_DIR / f".{dataset_id}.{run_id}.bak"
         transformed.to_csv(temp_output, index=False)
+        backup_created = False
+        output_installed = False
+
         con.execute("BEGIN TRANSACTION")
         try:
             con.register("incoming_frame", transformed)
@@ -184,11 +191,33 @@ def process_dataset(
                    VALUES (?, ?, ?, ?, ?)""",
                 [str(uuid.uuid4()), dataset_id, run_id, source_path.name, json.dumps(applied)],
             )
+
+            if output_path.exists():
+                os.replace(output_path, backup_output)
+                backup_created = True
+
             os.replace(temp_output, output_path)
+            output_installed = True
             con.execute("COMMIT")
         except Exception:
-            con.execute("ROLLBACK")
+            try:
+                con.execute("ROLLBACK")
+            except Exception:
+                pass
+
+            if backup_created and backup_output.exists():
+                if output_path.exists():
+                    output_path.unlink()
+                os.replace(backup_output, output_path)
+            elif output_installed and output_path.exists():
+                output_path.unlink()
             raise
+
+        if backup_created:
+            try:
+                backup_output.unlink(missing_ok=True)
+            except OSError:
+                pass
 
         return {
             "run_id": run_id,
@@ -213,3 +242,4 @@ def process_dataset(
     finally:
         con.close()
         temp_output.unlink(missing_ok=True)
+
