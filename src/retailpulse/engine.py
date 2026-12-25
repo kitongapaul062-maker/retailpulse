@@ -109,6 +109,42 @@ def read_dataset(path: Path) -> pd.DataFrame:
     raise ValueError("Only CSV and JSON files are supported.")
 
 
+
+def iter_csv_chunks(path: Path):
+    """Yield validated CSV batches without retaining previously yielded batches."""
+    if path.suffix.lower() != ".csv":
+        raise ValueError("Streaming CSV reader only supports .csv files.")
+    try:
+        with path.open("r", encoding="utf-8-sig", newline="") as source:
+            header = next(csv.reader(source), [])
+    except UnicodeDecodeError as exc:
+        raise ValueError("CSV must use UTF-8 encoding.") from exc
+    names = [name.strip() for name in header]
+    if not names or any(not name for name in names):
+        raise ValueError("CSV must contain non-empty column names.")
+    if len(set(names)) != len(names):
+        raise ValueError("CSV contains duplicate column names.")
+    total = 0
+    try:
+        reader = pd.read_csv(path, chunksize=CSV_CHUNK_ROWS, encoding="utf-8-sig")
+        try:
+            for chunk in reader:
+                total += len(chunk)
+                if total > MAX_DATASET_ROWS:
+                    raise ValueError(
+                        f"Dataset exceeds the configured limit of {MAX_DATASET_ROWS:,} rows."
+                    )
+                chunk.columns = names
+                yield _validate_frame(chunk)
+        finally:
+            reader.close()
+    except pd.errors.EmptyDataError as exc:
+        raise ValueError("CSV file is empty or has no header.") from exc
+    except UnicodeDecodeError as exc:
+        raise ValueError("CSV must use UTF-8 encoding.") from exc
+    if total == 0:
+        raise ValueError("Dataset contains no data rows.")
+
 def apply_transformations(
     frame: pd.DataFrame, config: dict[str, Any] | None = None
 ) -> tuple[pd.DataFrame, list[dict[str, Any]]]:
@@ -170,6 +206,136 @@ def apply_transformations(
     return result, applied
 
 
+def _sql_identifier(value: str) -> str:
+    return '"' + value.replace('"', '""') + '"'
+
+
+class _StreamingProcessingError(ValueError):
+    """Carry the number of source rows read when a streaming run fails."""
+
+    def __init__(self, message: str, input_rows: int) -> None:
+        super().__init__(message)
+        self.input_rows = input_rows
+
+
+def _process_csv_stream(
+    con: Any, dataset_id: str, source_path: Path, transform_config: dict[str, Any] | None,
+    temp_output: Path,
+) -> tuple[int, int, dict[str, Any], list[dict[str, Any]]]:
+    """Process CSV batches with DuckDB staging and stable source-row ordering."""
+    config = dict(transform_config or {})
+    requested_dedupe = config.pop("drop_duplicates", False)
+    if not isinstance(requested_dedupe, bool):
+        raise ValueError("drop_duplicates must be a boolean.")
+    staging = "rp_stage_" + uuid.uuid4().hex
+    final_table = "dataset_" + dataset_id.replace("-", "")
+    input_rows = 0
+    applied: list[dict[str, Any]] = []
+    columns: list[str] | None = None
+    ordinal_column = "__rp_internal_row_order__"
+    try:
+        for chunk in iter_csv_chunks(source_path):
+            row_offset = input_rows
+            input_rows += len(chunk)
+            transformed, steps = apply_transformations(chunk, config)
+            if columns is None:
+                columns = [str(column) for column in transformed.columns]
+                while ordinal_column in columns:
+                    ordinal_column += "_"
+                applied = steps
+            elif [str(column) for column in transformed.columns] != columns:
+                raise ValueError("CSV chunk schema changed during processing.")
+
+            # Store the original zero-based row position so SQL operations never
+            # reorder records, including DISTINCT operations spanning chunks.
+            staged_chunk = transformed.copy()
+            staged_chunk[ordinal_column] = range(row_offset, input_rows)
+            con.register("rp_incoming_chunk", staged_chunk)
+            try:
+                if row_offset == 0:
+                    con.execute(
+                        f"CREATE TABLE {_sql_identifier(staging)} AS "
+                        "SELECT * FROM rp_incoming_chunk"
+                    )
+                else:
+                    con.execute(
+                        f"INSERT INTO {_sql_identifier(staging)} SELECT * FROM rp_incoming_chunk"
+                    )
+            finally:
+                con.unregister("rp_incoming_chunk")
+
+        if not columns:
+            raise ValueError("Dataset contains no data rows.")
+
+        quoted = ", ".join(_sql_identifier(column) for column in columns)
+        ordinal = _sql_identifier(ordinal_column)
+        rank_column = "__rp_internal_keep_row__"
+        while rank_column in columns:
+            rank_column += "_"
+        rank_identifier = _sql_identifier(rank_column)
+        if requested_dedupe:
+            before = input_rows
+            con.execute(
+                f"CREATE OR REPLACE TABLE {_sql_identifier(final_table)} AS "
+                f"SELECT {quoted} FROM ("
+                f"SELECT {quoted}, {ordinal}, ROW_NUMBER() OVER ("
+                f"PARTITION BY {quoted} ORDER BY {ordinal}) AS {rank_identifier} "
+                f"FROM {_sql_identifier(staging)}"
+                f") WHERE {rank_identifier} = 1 ORDER BY {ordinal}"
+            )
+            output_rows = int(con.execute(
+                f"SELECT COUNT(*) FROM {_sql_identifier(final_table)}"
+            ).fetchone()[0])
+            applied.append({"type": "drop_duplicates", "removed": before - output_rows})
+        else:
+            con.execute(
+                f"CREATE OR REPLACE TABLE {_sql_identifier(final_table)} AS "
+                f"SELECT {quoted} FROM {_sql_identifier(staging)} ORDER BY {ordinal}"
+            )
+            output_rows = input_rows
+
+        missing_expr = ", ".join(
+            f"COUNT(*) FILTER (WHERE {_sql_identifier(column)} IS NULL) AS {_sql_identifier(column)}"
+            for column in columns
+        )
+        missing_values = con.execute(
+            f"SELECT {missing_expr} FROM {_sql_identifier(final_table)}"
+        ).fetchone()
+        missing = {
+            column: int(value)
+            for column, value in zip(columns, missing_values)
+            if value
+        }
+        duplicate_rows = int(con.execute(
+            f"SELECT COALESCE(SUM(n - 1), 0) FROM "
+            f"(SELECT COUNT(*) AS n FROM {_sql_identifier(final_table)} "
+            f"GROUP BY {quoted} HAVING COUNT(*) > 1)"
+        ).fetchone()[0])
+        report = {
+            "row_count": output_rows,
+            "column_count": len(columns),
+            "missing_by_column": missing,
+            "missing_cells": sum(missing.values()),
+            "duplicate_rows": duplicate_rows,
+            "quality_status": "warning" if missing or duplicate_rows else "passed",
+        }
+        destination = str(temp_output.resolve()).replace("'", "''")
+        con.execute(
+            f"COPY {_sql_identifier(final_table)} TO '{destination}' "
+            "(FORMAT CSV, HEADER TRUE)"
+        )
+        con.execute(f"DROP TABLE {_sql_identifier(staging)}")
+        return input_rows, output_rows, report, applied
+    except Exception as exc:
+        try:
+            con.execute(f"DROP TABLE IF EXISTS {_sql_identifier(staging)}")
+        except Exception:
+            pass
+        if isinstance(exc, _StreamingProcessingError):
+            raise
+        raise _StreamingProcessingError(str(exc), input_rows) from exc
+
+
 def process_dataset(
     dataset_id: str, source_path: Path, transform_config: dict[str, Any] | None = None
 ) -> dict[str, Any]:
@@ -184,27 +350,33 @@ def process_dataset(
     backup_created = False
     output_installed = False
     try:
-        frame = read_dataset(source_path)
-        input_rows = len(frame)
-        transformed, applied = apply_transformations(frame, transform_config)
-        report = quality_report(transformed)
         table_name = "dataset_" + dataset_id.replace("-", "")
-
-        # Stage the file and its fingerprint before committing database metadata.
-        transformed.to_csv(temp_output, index=False)
+        con.execute("BEGIN TRANSACTION")
+        if source_path.suffix.lower() == ".csv":
+            input_rows, output_rows, report, applied = _process_csv_stream(
+                con, dataset_id, source_path, transform_config, temp_output
+            )
+        else:
+            frame = read_dataset(source_path)
+            input_rows = len(frame)
+            transformed, applied = apply_transformations(frame, transform_config)
+            report = quality_report(transformed)
+            output_rows = len(transformed)
+            transformed.to_csv(temp_output, index=False)
+            con.register("incoming_frame", transformed)
+            con.execute(
+                f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM incoming_frame'
+            )
+            con.unregister("incoming_frame")
         output_sha256 = sha256_file(temp_output)
 
-        con.execute("BEGIN TRANSACTION")
         try:
-            con.register("incoming_frame", transformed)
-            con.execute(f'CREATE OR REPLACE TABLE "{table_name}" AS SELECT * FROM incoming_frame')
-            con.unregister("incoming_frame")
             con.execute(
                 """INSERT INTO runs
                    (run_id, dataset_id, status, input_rows, output_rows, quality_json, error_text,
                     source_sha256, config_sha256, output_sha256)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                [run_id, dataset_id, "success", input_rows, len(transformed),
+                [run_id, dataset_id, "success", input_rows, output_rows,
                  json.dumps(report), None, source_sha256, config_sha256, output_sha256],
             )
             con.execute(
@@ -215,7 +387,6 @@ def process_dataset(
                 [str(uuid.uuid4()), dataset_id, run_id, source_path.name, json.dumps(applied),
                  source_sha256, config_sha256, output_sha256],
             )
-
             if output_path.exists():
                 os.replace(output_path, backup_output)
                 backup_created = True
@@ -239,18 +410,18 @@ def process_dataset(
         if backup_created:
             backup_output.unlink(missing_ok=True)
         return {
-            "run_id": run_id,
-            "status": "success",
-            "input_rows": input_rows,
-            "output_rows": len(transformed),
-            "quality": report,
-            "transformations": applied,
-            "output_file": output_path.name,
-            "source_sha256": source_sha256,
-            "config_sha256": config_sha256,
-            "output_sha256": output_sha256,
+            "run_id": run_id, "status": "success", "input_rows": input_rows,
+            "output_rows": output_rows, "quality": report, "transformations": applied,
+            "output_file": output_path.name, "source_sha256": source_sha256,
+            "config_sha256": config_sha256, "output_sha256": output_sha256,
+            "processing_mode": "streaming_csv" if source_path.suffix.lower() == ".csv" else "in_memory_json",
         }
     except Exception as exc:
+        input_rows = max(input_rows, getattr(exc, "input_rows", 0))
+        try:
+            con.execute("ROLLBACK")
+        except Exception:
+            pass
         try:
             con.execute(
                 """INSERT INTO runs
@@ -266,4 +437,3 @@ def process_dataset(
     finally:
         con.close()
         temp_output.unlink(missing_ok=True)
-        # A backup is only retained if recovery itself failed; never silently delete it.
