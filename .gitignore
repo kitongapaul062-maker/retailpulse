@@ -13,8 +13,4 @@ data/raw/*
 data/processed/*
 !data/raw/.gitkeep
 !data/processed/.gitkeep
-
-src/*.egg-info/
-
-backups/
-src/*.egg-info/
+src/retailpulse.egg-info/
